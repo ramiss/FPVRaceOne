@@ -33,7 +33,47 @@ let _iAmRaceInitiator = true;
 // replay of "started" for a tab that joined mid-race.  If `started` arrives
 // and we haven't pressed Start locally in the last 30 s, we're a spectator
 // and must run startRaceDisplayOnly() to sync the timer + flash animation.
-let _localRaceStartTs = 0;
+//
+// Kept in sessionStorage as well (per tab, survives a reload, gone when the
+// tab closes) so the tab that started a race still owns the announcer after
+// it reloads mid-race.  See _isMyRunningRace().
+let _localRaceStartTs = (() => {
+  try { return parseInt(sessionStorage.getItem('fpvLocalRaceStartTs') || '0', 10) || 0; }
+  catch (_) { return 0; }
+})();
+function _setLocalRaceStartTs(ts) {
+  _localRaceStartTs = ts;
+  try {
+    if (ts) sessionStorage.setItem('fpvLocalRaceStartTs', String(ts));
+    else sessionStorage.removeItem('fpvLocalRaceStartTs');
+  } catch (_) { /* private mode / storage disabled — in-memory value still works */ }
+}
+
+// Did THIS tab start the race that is running now?  `elapsedMs` is how long
+// the unit says the race has been running (0 for a live "started").  The
+// race therefore began at now - elapsedMs, which must fall after this tab's
+// Start press and within the countdown that follows it.
+//
+// This used to be "pressed Start within the last 30 s", which is only true
+// for the live broadcast.  The onConnect replay a tab gets when its stream
+// reconnects mid-race — laptop sleep, WiFi drop — failed it for any race
+// older than 30 s, so the tab that started the race demoted itself to
+// spectator and announced nothing for the rest of it (reported 2026-10-04).
+// Matching the start instant keeps the multi-tab rule exact: a race some
+// other tab started, even one that began while this tab slept, still makes
+// this tab a spectator.
+function _isMyRunningRace(elapsedMs) {
+  if (!_localRaceStartTs) return false;
+  const raceBeganAt = Date.now() - (elapsedMs || 0);
+  // Upper bound 60 s: the countdown waits for each spoken phrase with a 15 s
+  // safety timeout per phrase, so a stalled speech engine can stretch the
+  // gap between the Start press and the race beginning well past 30 s.  A
+  // wider window cannot misattribute another tab's race in practice: a stop
+  // clears _localRaceStartTs, so another race could only match if this tab
+  // missed that stop AND the new race began within a minute of our press.
+  return raceBeganAt >= _localRaceStartTs - 3000 &&    // latency / clock slack
+         raceBeganAt <= _localRaceStartTs + 60000;     // countdown + start latency
+}
 
 // --- Wizard loop control (prevents stale timers/fetches blocking restart) ---
 let wizardRecordingTimerId = null;
@@ -300,6 +340,225 @@ async function fetchWithRetry(url, options, maxAttempts = 3, delayMs = 1000) {
   throw new Error(`fetchWithRetry: ${url} failed after ${maxAttempts} attempts`);
 }
 
+// ── Footer stats: CPU load + practical link quality ─────────────────────────
+//
+// Fed by the unit's 1 Hz SSE "stats" event ({"s":seq,"c":cpu,"st":[[ip,rssi]]})
+// plus a round-trip probe every 10 s.  The badge combines three passive
+// measurements of the link in BOTH directions, none of which adds bulk traffic:
+//
+//   uplink    — the RSSI the unit hears THIS device at (its "st" entry, matched
+//               by the address the unit sent in the SSE "you" event).
+//   downlink  — delivery of the 1 Hz ticks themselves: a tick that arrives
+//               late was held up by retransmissions; a missing seq was lost.
+//   both      — /api/ping round-trip time, including connection setup, which
+//               is exactly what every real request on this unit pays.
+//
+// Real throughput needs bulk data, which spends the airtime this is meant to
+// protect, so it is measured only on demand: click the badge.
+//
+// During a race the unit sends one {"p":1} and goes quiet; the footer shows a
+// dash and the probe stops, so nothing here runs while the timer does.
+let footerStatsMyIp       = null;
+let footerStatsLastSeq    = 0;
+let footerStatsLastAt     = 0;
+let footerStatsPaused     = false;
+let footerStatsStale      = false;
+let footerStatsStaleTimer = null;
+let footerProbeTimer      = null;
+let footerCpuSmoothed     = null;
+let footerRssi            = null;
+let footerLastTest        = null;     // { down, up } in kbit/s, from the last click
+const footerTicks = [];               // last 10 ticks: { late ms, missed count }
+const footerRtts  = [];               // last 3 probes: ms, or null for a failure
+
+function footerStatsOnMessage(raw) {
+  let d;
+  try { d = JSON.parse(raw); } catch (_) { return; }
+  const wrap = document.getElementById('footerStats');
+  if (wrap) wrap.style.display = '';
+  const now = performance.now();
+
+  if (d.p) {
+    footerStatsPaused = true;
+    footerTicks.length = 0;
+    footerStatsLastSeq = 0;
+    footerStatsLastAt  = 0;
+    clearTimeout(footerStatsStaleTimer);
+    footerStatsStale = false;
+    footerRender();
+    return;
+  }
+  footerStatsPaused = false;
+
+  // Delivery.  Only compare against a previous tick from the same run of the
+  // counter — a smaller seq means the unit rebooted, so start over.
+  if (footerStatsLastSeq && d.s > footerStatsLastSeq) {
+    const gapTicks = d.s - footerStatsLastSeq;
+    footerTicks.push({
+      missed: gapTicks - 1,
+      late:   Math.max(0, (now - footerStatsLastAt) - 1000 * gapTicks),
+    });
+    if (footerTicks.length > 10) footerTicks.shift();
+  }
+  footerStatsLastSeq = d.s;
+  footerStatsLastAt  = now;
+
+  if (typeof d.c === 'number' && d.c >= 0) {
+    // A single 1 s window is noisy; a light EMA keeps the number readable.
+    footerCpuSmoothed = (footerCpuSmoothed == null) ? d.c : footerCpuSmoothed * 0.6 + d.c * 0.4;
+  }
+
+  footerRssi = null;
+  if (Array.isArray(d.st)) {
+    const me = d.st.find(p => p[0] === footerStatsMyIp);
+    if (me) footerRssi = me[1];
+  }
+
+  // No tick for 3.5 s outside a race means the downlink has stalled.
+  footerStatsStale = false;
+  clearTimeout(footerStatsStaleTimer);
+  footerStatsStaleTimer = setTimeout(() => { footerStatsStale = true; footerRender(); }, 3500);
+
+  if (!footerProbeTimer) {
+    // First probe a couple of seconds in, clear of the page-load burst.
+    setTimeout(footerProbe, 2000);
+    footerProbeTimer = setInterval(footerProbe, 10000);
+  }
+  footerRender();
+}
+
+async function footerProbe() {
+  if (footerStatsPaused || document.visibilityState !== 'visible') return;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  const t0 = performance.now();
+  let ms = null;
+  try {
+    const r = await fetch('/api/ping', { cache: 'no-store', signal: ctrl.signal });
+    if (r.ok) ms = performance.now() - t0;
+  } catch (_) { /* timeout or network error: recorded as a failure */ }
+  clearTimeout(timer);
+  footerRtts.push(ms);
+  if (footerRtts.length > 3) footerRtts.shift();
+  footerRender();
+}
+
+// 2 = Good, 1 = Fair, 0 = Poor, null = no verdict (paused / no data yet).
+function footerGrade() {
+  if (footerStatsPaused) return { grade: null };
+  const ok      = footerRtts.filter(x => x != null);
+  const fails   = footerRtts.length - ok.length;
+  const rttMed  = ok.length ? ok.slice().sort((a, b) => a - b)[Math.floor(ok.length / 2)] : null;
+  const maxLate = footerTicks.reduce((m, t) => Math.max(m, t.late), 0);
+  const missed  = footerTicks.reduce((m, t) => m + t.missed, 0);
+  const rssi    = footerRssi;
+
+  let grade = 2;
+  if ((rttMed != null && rttMed > 80) || maxLate > 300 || (rssi != null && rssi < -70)) grade = 1;
+  if (footerStatsStale || fails > 0 || (rttMed != null && rttMed > 300) ||
+      missed > 0 || maxLate > 1500 || (rssi != null && rssi < -80)) grade = 0;
+  return { grade, rttMed, fails, maxLate, missed, rssi };
+}
+
+function footerRender() {
+  const cpuEl  = document.getElementById('footerCpu');
+  const dotEl  = document.getElementById('footerLinkDot');
+  const textEl = document.getElementById('footerLinkText');
+  const linkEl = document.getElementById('footerLink');
+  if (!cpuEl || !dotEl || !textEl || !linkEl) return;
+
+  if (footerStatsPaused) {
+    cpuEl.textContent  = 'CPU –';
+    textEl.textContent = 'Paused (race)';
+    dotEl.style.background = '#888';
+    linkEl.title = 'Stats pause while a race runs';
+    return;
+  }
+  cpuEl.textContent = (footerCpuSmoothed == null) ? 'CPU –' : `CPU ${Math.round(footerCpuSmoothed)}%`;
+
+  const g = footerGrade();
+  const labels = ['Poor', 'Fair', 'Good'];
+  const colors = ['#ff5555', '#fbbf24', '#4ade80'];
+  textEl.textContent = footerStatsStale ? 'No updates' : `Link ${labels[g.grade]}`;
+  dotEl.style.background = colors[g.grade];
+
+  const lines = [
+    `Unit hears this device at: ${g.rssi != null ? g.rssi + ' dBm' : 'unknown'}`,
+    `Round trip: ${g.rttMed != null ? Math.round(g.rttMed) + ' ms' : 'measuring…'}` +
+      (g.fails ? ` (${g.fails} of last ${footerRtts.length} failed)` : ''),
+    `Update delivery: worst ${Math.round(g.maxLate)} ms late, ${g.missed} missed of last ${footerTicks.length}`,
+  ];
+  if (footerLastTest) {
+    lines.push(`Last throughput test: ↓ ${footerFmtRate(footerLastTest.down)}  ↑ ${footerFmtRate(footerLastTest.up)}`);
+  }
+  lines.push('Click to run a throughput test');
+  linkEl.title = lines.join('\n');
+}
+
+function footerFmtRate(kbps) {
+  if (kbps == null) return 'failed';
+  return kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbit/s` : `${Math.round(kbps)} kbit/s`;
+}
+
+// Timed transfer with a hard 20 s ceiling.  Returns kbit/s, or null on failure.
+async function footerTimedTransfer(url, options, bytes) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  const t0 = performance.now();
+  try {
+    const r = await fetch(url, { ...options, cache: 'no-store', signal: ctrl.signal });
+    if (r.status === 409) return 'race';
+    if (!r.ok) return null;
+    await r.arrayBuffer();              // the download is only done once the body is
+    const ms = performance.now() - t0;
+    return (bytes * 8) / ms;            // bytes*8 / ms == kbit/s
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function footerRunLinkTest() {
+  const overlay = document.createElement('div');
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:9999;display:flex;align-items:center;justify-content:center;';
+  const box = document.createElement('div');
+  box.style.cssText = 'background:var(--card-bg,#fff);color:#222;border-radius:10px;padding:24px 28px;max-width:360px;width:90%;box-shadow:0 8px 32px rgba(0,0,0,0.3);font-family:inherit;font-size:14px;';
+  box.innerHTML = '<h3 style="margin:0 0 12px;font-size:17px;">Link throughput test</h3><div id="_ltBody">Testing download…</div>' +
+                  '<div style="text-align:right;margin-top:18px;"><button id="_ltClose" style="padding:8px 20px;border-radius:6px;border:1px solid #aaa;background:#f5f5f5;color:#333;cursor:pointer;">Close</button></div>';
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+  const body = box.querySelector('#_ltBody');
+  box.querySelector('#_ltClose').onclick = () => overlay.remove();
+
+  if (footerStatsPaused) {
+    body.textContent = 'Not available while a race is running.';
+    return;
+  }
+  const DOWN_BYTES = 256 * 1024, UP_BYTES = 64 * 1024;
+  const down = await footerTimedTransfer('/api/linktest/down?kb=256', {}, DOWN_BYTES);
+  if (down === 'race') { body.textContent = 'Not available while a race is running.'; return; }
+  body.textContent = 'Testing upload…';
+  // octet-stream on purpose: the firmware would buffer a form-encoded body in RAM.
+  const up = await footerTimedTransfer('/api/linktest/up',
+    { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: new Uint8Array(UP_BYTES) },
+    UP_BYTES);
+  if (up === 'race') { body.textContent = 'Not available while a race is running.'; return; }
+
+  footerLastTest = { down, up };
+  body.innerHTML = `Download (unit → this device): <b>${footerFmtRate(down)}</b><br>` +
+                   `Upload (this device → unit): <b>${footerFmtRate(up)}</b><br>` +
+                   '<span style="color:#666;font-size:12px;">256 KB down, 64 KB up, including connection setup.</span>';
+  footerRender();
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const link = document.getElementById('footerLink');
+  if (!link) return;
+  link.addEventListener('click', footerRunLinkTest);
+  link.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); footerRunLinkTest(); } });
+});
+
 var timerInterval;
 var lapTimerStartMs = 0;            // Start time for current lap timer
 // Race-relative time of the last gate crossing, and the Date.now() reference
@@ -522,6 +781,37 @@ function startKeepaliveWatchdog() {
   }, 10000);
 }
 
+// Counts SSE opens in this page's life.  The first follows page init, which
+// has just fetched everything; any later one is a genuine reconnect.
+let _sseOpenCount = 0;
+
+// Bring the lap table back in line with the device after the stream was
+// down.  Laps crossed in the gap are added silently — announcing a burst of
+// stale laps on reconnect would be worse than saying nothing — and the next
+// live lap is then announced with its correct number.  Skips the rebuild when
+// nothing was missed, so a reconnect costs one small request and no redraw.
+async function _resyncLapsAfterReconnect() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const lapNoBefore = lapNo;
+    let ld;
+    try {
+      const r = await fetchWithRetry('/api/laps/current', {}, 2, 1000);
+      ld = await r.json();
+    } catch (_) { return; }
+    // A live lap landed while the request was in flight: the reply may or
+    // may not include it, so ask again rather than risk dropping it.
+    if (lapNo !== lapNoBefore) continue;
+    const laps = Array.isArray(ld.laps) ? ld.laps : [];
+    const last = laps.length ? laps[laps.length - 1] : null;
+    const deviceLastNo = last ? (Number.isFinite(last.lapNumber) ? last.lapNumber : laps.length - 1) : -1;
+    if (deviceLastNo === lapNo) return;            // nothing missed
+    console.log(`[Reconnect] resyncing laps: page had ${lapNo}, device has ${deviceLastNo}`);
+    _restoreInProgressLaps(laps, { keepExclusions: true });
+    setLapTimerFromLastLap(laps);
+    return;
+  }
+}
+
 // Called every time the SSE connection (re)opens. Restores any server-side state
 // that was active before the connection dropped.
 async function onWiFiReconnect() {
@@ -556,7 +846,17 @@ async function onWiFiReconnect() {
   // On initial page load the DOMContentLoaded IIFE already ran the full init. The
   // SSE onopen fires shortly after and would duplicate every fetch. Skip it: polling
   // keeps node/lap state fresh and the clock is already running.
-  if (_pageInitDone) return;
+  //
+  // That polling only exists in MASTER mode.  A single or client tab has no
+  // lap poll, so a stream that dropped mid-race (laptop sleep, a WiFi blip)
+  // came back with every lap crossed in the gap missing from its table — and
+  // a lap counter behind the device's, so the laps it then announced were
+  // numbered wrong.  Resync the laps on every reconnect after the first open.
+  _sseOpenCount++;
+  if (_pageInitDone) {
+    if (_sseOpenCount > 1 && mnNodeMode !== 1) _resyncLapsAfterReconnect();
+    return;
+  }
 
   // Re-fetch mode and race state to restore everything after a page reload or reconnect.
   try {
@@ -696,6 +996,10 @@ function setupWiFiEvents() {
   eventSource.addEventListener("tune", function (e) {
     if (e.data === 'start') showCalibrationBanner(); else hideCalibrationBanner();
   }, false);
+
+  // Footer stats — see footerStats* further down.
+  eventSource.addEventListener("you", function (e) { footerStatsMyIp = e.data; }, false);
+  eventSource.addEventListener("stats", function (e) { footerStatsOnMessage(e.data); }, false);
 
   eventSource.addEventListener("error", function (e) {
     if (e.target.readyState !== EventSource.OPEN) {
@@ -849,9 +1153,13 @@ function setupWiFiEvents() {
       stopRaceButton.disabled = false;
       addLapButton.disabled = false;
       applyAddLapButtonUI();
-      // Self-heal: if we didn't originate this locally (missed prearming,
-      // late-join replay, cross-tab), enter spectator mode now.
-      if (!isLocalOrigin) {
+      // Self-heal: if this race is not the one this tab started (missed
+      // prearming, late-join replay, cross-tab), enter spectator mode now.
+      // Matched by start instant, not by "pressed in the last 30 s" — see
+      // _isMyRunningRace() for why the replay after a reconnect needs that.
+      if (_isMyRunningRace(offsetMs)) {
+        _iAmRaceInitiator = true;
+      } else {
         _iAmRaceInitiator = false;
       }
       if (!_iAmRaceInitiator) {
@@ -870,7 +1178,7 @@ function setupWiFiEvents() {
       // clear the local-start timestamp so origin detection for the next
       // race is based on a fresh startRace() call, not this stale one.
       _iAmRaceInitiator = true;
-      _localRaceStartTs = 0;
+      _setLocalRaceStartTs(0);
     } else if (e.data === "cleared") {
       // Another tab cleared laps — mirror the table wipe locally.
       const hdr = lapTable ? lapTable.rows.length : 0;
@@ -3597,13 +3905,18 @@ function _renderExcludeCell(row, n) {
 }
 
 // Silently restore in-progress laps after page reload — no TTS, no state side-effects
-function _restoreInProgressLaps(laps) {
+function _restoreInProgressLaps(laps, opts = {}) {
   lapNo = -1;
   lapTimes = [];
   // Exclusions live in this tab only — the firmware has no concept of them, so
   // a page reload mid-race cannot recover which laps were set aside.  Clear
   // rather than carry a stale set onto a freshly rebuilt table.
-  excludedLaps.clear();
+  //
+  // EXCEPT on a stream reconnect (opts.keepExclusions): the tab never went
+  // away, its set is still correct, and exclusions are keyed by the lap's
+  // true number, which the rebuild preserves.  Clearing there would silently
+  // undo the pilot's choices every time a weak link blipped.
+  if (!opts.keepExclusions) excludedLaps.clear();
   const table = document.getElementById('lapTable');
   if (table) while (table.rows.length > 1) table.deleteRow(1);
   let cumMs = 0;
@@ -4608,7 +4921,7 @@ async function startRace() {
   updateLapCounter();
   _raceCountdownAborted = false;
   _iAmRaceInitiator = true;   // this tab owns the announcer for this race
-  _localRaceStartTs = Date.now();
+  _setLocalRaceStartTs(Date.now());
   startRaceButton.disabled = true;
   startRaceButton.classList.add('active');
   stopRaceButton.disabled = false;  // allow cancelling during countdown

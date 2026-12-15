@@ -623,9 +623,20 @@
     </main>
 
     <footer>
-      <div class="footer-bar" style="display:flex; align-items:center; justify-content:center; padding: 4px 12px;">
+      <div class="footer-bar" style="display:flex; align-items:center; justify-content:center; flex-wrap:wrap; gap:4px 14px; padding: 4px 12px;">
         <span id="firmwareVersion" style="font-size: 12px; color: rgba(255,255,255,0.9);">
           FPVRaceOne Personal Lap Timer
+        </span>
+        <!-- Live unit stats, fed by the 1 Hz SSE "stats" event (see
+             footerStats* in script.js).  Hidden until the first message, and
+             shows a dash while a race runs because the unit pauses them. -->
+        <span id="footerStats" style="display:none; font-size:12px; color:rgba(255,255,255,0.9); white-space:nowrap;">
+          <span id="footerCpu" title="Unit CPU load, last second">CPU –</span>
+          <span style="opacity:.5; margin:0 6px;">|</span>
+          <span id="footerLink" role="button" tabindex="0" style="cursor:pointer;"
+                title="Link quality — click to run a throughput test">
+            <span id="footerLinkDot" style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#888; margin-right:5px; vertical-align:middle;"></span><span id="footerLinkText">Link –</span>
+          </span>
         </span>
       </div>
     </footer>

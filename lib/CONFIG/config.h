@@ -144,7 +144,12 @@
 // CPU load measurement window.  Driven from parallelTask, never from a web
 // handler — computing load needs a window, and blocking an AsyncWebServer
 // handler risks the TCP slot exhaustion this project is sensitive to.
-#define CPU_MONITOR_WINDOW_MS           5000
+//
+// 1 s, not 5 s: the web footer shows CPU load live, once a second.  A window
+// costs two uxTaskGetSystemState() snapshots (tens of microseconds), so the
+// shorter window is not a CPU concern — it only makes a single reading
+// noisier, which the browser smooths.  Diagnostics reads the same window.
+#define CPU_MONITOR_WINDOW_MS           1000
 
 // (TIMING_MARKER_ENABLED moved up to sit beside HARNESS_LOG_ENABLED under the
 // "TURN ON FOR EMULATOR AND HARNESS USE" banner — the two are always flipped

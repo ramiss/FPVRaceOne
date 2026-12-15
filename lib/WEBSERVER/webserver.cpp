@@ -29,6 +29,7 @@ extern "C" {
 #include "esp_timer.h"   // clock probe + anchor reporting (§8)
 #include "debug.h"
 #include "config.h"
+#include "cpumon.h"      // footer CPU reading — see _sendFooterStats()
 
 #ifdef ESP32S3
 #include "rgbled.h"
@@ -977,6 +978,74 @@ void Webserver::startAP() {
     startServices();
 }
 
+// ── Footer stats: CPU load + per-station signal, SSE "stats" at 1 Hz ───────
+//
+// Pushed, never polled: every poll is a new TCP connection (Connection: close),
+// and at 1 Hz per viewer that would keep the 5-deep accept backlog and the 16
+// TCP slots under constant pressure.  One ~60-byte message on the stream the
+// page already holds open costs less than the RSSI chart does.
+//
+// Payload: {"s":seq,"c":cpuBusy%,"st":[["ip",rssi],...]}
+//   seq  — increments per message, so the browser can count missed ticks; the
+//          browser also times arrivals, which measures downlink delivery.
+//   c    — the CPU monitor's last closed 1 s window (-1 until the first).  Read
+//          on this task, which is the one that computes it, so no race.
+//   st   — every associated station's RSSI AS THE UNIT HEARS IT (the uplink
+//          half of the link), keyed by its DHCP address.  The browser picks
+//          its own entry using the address sent to it in the SSE "you" event.
+//
+// What is deliberately NOT here: TCP round-trip time and retransmissions.
+// lwIP keeps RTT in 500 ms ticks (useless on a LAN) and this build has no
+// lwIP statistics (CONFIG_LWIP_STATS unset), nor WiFi TX/RX stats.  The
+// browser measures round-trip time itself instead (see data/script.js).
+//
+// Paused during a race: one {"p":1} on entry, then silence until it ends.
+void Webserver::_sendFooterStats(uint32_t currentTimeMs) {
+    if (!servicesStarted || events.count() == 0) return;
+    if ((currentTimeMs - _statsSentMs) < 1000) return;
+    _statsSentMs = currentTimeMs;
+
+    const bool racing = (timer && timer->isRunning()) ||
+                        (multiNode && multiNode->isMasterRaceActive());
+    if (racing) {
+        if (!_statsPaused) {
+            _statsPaused = true;
+            events.send("{\"p\":1}", "stats");
+        }
+        return;
+    }
+    _statsPaused = false;
+
+    int cpu = -1;
+#if CPU_MONITOR_ENABLED
+    const CpuMonitor::Snapshot& snap = CpuMonitor::getInstance().getLast();
+    if (snap.valid) cpu = snap.busyPercent;
+#endif
+
+    char buf[320];
+    int n = snprintf(buf, sizeof(buf), "{\"s\":%u,\"c\":%d,\"st\":[",
+                     (unsigned)++_statsSeq, cpu);
+
+    wifi_sta_list_t staList = {};
+    esp_netif_t* apNetif = WiFi.AP.netif();
+    if (apNetif && esp_wifi_ap_get_sta_list(&staList) == ESP_OK && staList.num > 0) {
+        esp_netif_pair_mac_ip_t pairs[ESP_WIFI_MAX_CONN_NUM] = {};
+        const int count = staList.num < ESP_WIFI_MAX_CONN_NUM ? staList.num : ESP_WIFI_MAX_CONN_NUM;
+        for (int i = 0; i < count; i++) memcpy(pairs[i].mac, staList.sta[i].mac, 6);
+        if (esp_netif_dhcps_get_clients_by_mac(apNetif, count, pairs) == ESP_OK) {
+            bool first = true;
+            for (int i = 0; i < count && n < (int)sizeof(buf) - 40; i++) {
+                if (pairs[i].ip.addr == 0) continue;   // associated, no lease yet
+                n += snprintf(buf + n, sizeof(buf) - n, "%s[\"" IPSTR "\",%d]",
+                              first ? "" : ",", IP2STR(&pairs[i].ip), (int)staList.sta[i].rssi);
+                first = false;
+            }
+        }
+    }
+    snprintf(buf + n, sizeof(buf) - n, "]}");
+    events.send(buf, "stats");
+}
+
 void Webserver::update(uint32_t currentTimeMs) {
     handleWebUpdate(currentTimeMs);
 }
@@ -1042,6 +1111,8 @@ void Webserver::handleWebUpdate(uint32_t currentTimeMs) {
             events.send(tuning ? "start" : "done", "tune");
         }
     }
+
+    _sendFooterStats(currentTimeMs);
 
     // Coalesced director-state push.  Request threads only set a flag; the
     // multi-kilobyte payload is built here, once per interval, on one task.
@@ -1606,6 +1677,65 @@ void Webserver::startServices() {
         String json = String("{\"firmwareVersion\":\"") + FIRMWARE_VERSION + "\",\"buildTimestamp\":\"" + _buildTimestamp + "\"}";
         request->send(200, "application/json", json);
     });
+
+    // ── Link probes for the footer badge ────────────────────────────────────
+    //
+    // /api/ping: the browser times this every 10 s for its round-trip reading.
+    // No work, so what it measures is the link plus connection setup — the
+    // same cost every real request pays under Connection: close.
+    //
+    // A 2-byte 200, NOT an empty 204.  Measured 2026-09-30 on the bench: the
+    // library's empty 204 reached first byte 27-89 ms after connect, against
+    // 8 ms for a small 200 on the same link, which would have read as a bad
+    // link on a good one.
+    server.on("/api/ping", HTTP_GET, [](AsyncWebServerRequest *request) {
+        AsyncWebServerResponse *r = request->beginResponse(200, "text/plain", "ok");
+        r->addHeader("Cache-Control", "no-store");
+        request->send(r);
+    });
+
+    // On-demand throughput test, refused during a race.  Download streams
+    // `kb` KiB of filler from a callback (nothing buffered); upload discards
+    // the body as it arrives.  Both are bulk airtime by design, which is why
+    // they only ever run when the user presses the button.
+    server.on("/api/linktest/down", HTTP_GET, [this](AsyncWebServerRequest *request) {
+        if ((timer && timer->isRunning()) || (multiNode && multiNode->isMasterRaceActive())) {
+            request->send(409, "application/json", "{\"error\":\"race running\"}");
+            return;
+        }
+        size_t kb = 256;
+        if (request->hasParam("kb")) kb = (size_t)request->getParam("kb")->value().toInt();
+        if (kb < 16) kb = 16;
+        if (kb > 1024) kb = 1024;
+        const size_t total = kb * 1024;
+        // The library does NOT clamp a callback response to its declared
+        // length — len is just the free buffer/window — so stop at `total`.
+        AsyncWebServerResponse *r = request->beginResponse("application/octet-stream", total,
+            [total](uint8_t *buf, size_t maxLen, size_t index) -> size_t {
+                if (index >= total) return 0;
+                const size_t n = (total - index) < maxLen ? (total - index) : maxLen;
+                memset(buf, 0x5A, n);
+                return n;
+            });
+        r->addHeader("Cache-Control", "no-store");
+        request->send(r);
+    });
+
+    // Upload half.  The client MUST send Content-Type application/octet-stream:
+    // form-encoded or key=value text/plain bodies are accumulated in RAM by
+    // the library, which for a 64 KB test would be a heap hazard.
+    server.on("/api/linktest/up", HTTP_POST,
+        [this](AsyncWebServerRequest *request) {
+            if ((timer && timer->isRunning()) || (multiNode && multiNode->isMasterRaceActive())) {
+                request->send(409, "application/json", "{\"error\":\"race running\"}");
+                return;
+            }
+            char out[40];
+            snprintf(out, sizeof(out), "{\"bytes\":%u}", (unsigned)request->contentLength());
+            request->send(200, "application/json", out);
+        },
+        nullptr,
+        [](AsyncWebServerRequest *, uint8_t *, size_t, size_t, size_t) { /* discard */ });
 
     // ── OTA: check for updates ──────────────────────────────────────────────
     // Schedules the check on Core 0 and returns 202 immediately.  The check
@@ -2400,6 +2530,12 @@ EEPROM:\n";
         // its stream before "done" is exactly the one whose banner needs
         // clearing, and "done" to a fresh page is a no-op.
         client->send(rx && rx->isSettingFrequency() ? "start" : "done", "tune", millis(), 1000);
+
+        // Tell this browser its own address, so it can find its entry in the
+        // per-station signal list carried by the 1 Hz "stats" event.
+        if (client->client()) {
+            client->send(client->client()->remoteIP().toString().c_str(), "you", millis(), 1000);
+        }
 
         // Multi-tab sync: if a race is already running when this browser
         // connects (late-joiner scenario), replay raceState=started so the

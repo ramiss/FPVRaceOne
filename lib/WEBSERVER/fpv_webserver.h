@@ -166,6 +166,12 @@ class Webserver : public TransportInterface {
     // edges (start / done) are published.  See handleWebUpdate().
     bool _tunePublished = false;
 
+    // Footer stats (SSE "stats", 1 Hz).  See _sendFooterStats().
+    void _sendFooterStats(uint32_t currentTimeMs);
+    uint32_t _statsSentMs  = 0;
+    uint32_t _statsSeq     = 0;      // lets the browser count missed ticks
+    bool     _statsPaused  = false;  // true while a race runs; one "paused" is sent on entry
+
     wifi_mode_t wifiMode = WIFI_OFF;
     wl_status_t lastStatus = WL_IDLE_STATUS;
     volatile wifi_mode_t changeMode = WIFI_OFF;
